@@ -446,14 +446,14 @@ def _calc_community_ratio(sale_records, rental_records):
     rent_per_sqms = [r["rent_per_sqm"] for r in rental_records if r.get("rent_per_sqm")]
 
     if not sale_prices or not rent_per_sqms:
-        return None
+        return None, None
 
     avg_sale = sum(sale_prices) / len(sale_prices)
     avg_rent = sum(rent_per_sqms) / len(rent_per_sqms)
     ratio = avg_sale / (avg_rent * 12) if avg_rent > 0 else 0
     yield_pct = (avg_rent * 12 / avg_sale * 100) if avg_sale > 0 else 0
 
-    return {
+    community = {
         "成交记录数": len(sale_prices),
         "租赁记录数": len(rent_per_sqms),
         "均价(元/㎡)": int(avg_sale),
@@ -463,28 +463,100 @@ def _calc_community_ratio(sale_records, rental_records):
         "租金收益率(%)": round(yield_pct, 2),
     }
 
+    # ---- 按户型（卧室数）分组计算（成交记录无户型，通过租赁面积映射）----
+    from collections import defaultdict
+
+    # 从租赁记录构建: 卧室数 → 面积集合
+    bed_areas = defaultdict(set)
+    for r in rental_records:
+        if r.get("layout") and r.get("area"):
+            beds = _extract_bedrooms(r["layout"])
+            if beds:
+                bed_areas[beds].add(float(r["area"]))
+
+    # 按面积将成交记录归入户型组（精确匹配 + 8% 容忍度）
+    sale_by_bed = defaultdict(list)
+    TOL = 0.08
+    for r in sale_records:
+        if not r.get("unit_price") or not r.get("area"):
+            continue
+        sa = float(r["area"])
+        matched = False
+        for beds, areas in bed_areas.items():
+            if sa in areas:
+                sale_by_bed[beds].append(r["unit_price"])
+                matched = True
+                break
+        if matched:
+            continue
+        for beds, areas in bed_areas.items():
+            for ref_area in areas:
+                if ref_area > 0 and abs(sa - ref_area) / ref_area <= TOL:
+                    sale_by_bed[beds].append(r["unit_price"])
+                    matched = True
+                    break
+            if matched:
+                break
+
+    # 租赁记录按卧室数分组
+    rent_by_bed = defaultdict(list)
+    for r in rental_records:
+        if r.get("rent_per_sqm") and r.get("layout"):
+            beds = _extract_bedrooms(r["layout"])
+            if beds:
+                rent_by_bed[beds].append(r["rent_per_sqm"])
+
+    layout_results = {}
+    for beds in sorted(set(list(sale_by_bed.keys()) + list(rent_by_bed.keys()))):
+        s_prices = sale_by_bed.get(beds, [])
+        r_prices = rent_by_bed.get(beds, [])
+        if len(s_prices) < 2 or len(r_prices) < 2:
+            continue
+        avg_s = sum(s_prices) / len(s_prices)
+        avg_r = sum(r_prices) / len(r_prices)
+        r = avg_s / (avg_r * 12) if avg_r > 0 else 0
+        y = (avg_r * 12 / avg_s * 100) if avg_s > 0 else 0
+        layout_results[f"{beds}室"] = {
+            "成交记录数": len(s_prices),
+            "租赁记录数": len(r_prices),
+            "均价(元/㎡)": int(avg_s),
+            "每平米月租(元)": round(avg_r, 2),
+            "租售比(年)": round(r, 1),
+            "租金收益率(%)": round(y, 2),
+        }
+
+    return community, layout_results
+
+
+def _extract_bedrooms(layout: str):
+    """从户型字符串提取卧室数：'3室2厅1卫' -> 3"""
+    import re
+    m = re.match(r'(\d+)室', layout)
+    return int(m.group(1)) if m else None
+
 
 def match_and_calculate(
     sale_records: list[dict],
     rental_records: list[dict],
     months: int = 3,
-    area_tolerance: float = 0.15,  # 面积差异容忍度 (15%)
+    area_tolerance: float = 0.08,
 ) -> list[dict]:
-    """匹配相似面积的近期成交和租赁记录，计算租售比
+    """按户型维度匹配成交和租赁记录，计算每组租售比。
 
-    Args:
-        sale_records: 成交记录列表
-        rental_records: 租赁记录列表
-        months: 只考虑近 N 个月的数据
-        area_tolerance: 面积匹配容忍度
+    核心思路：成交记录不含户型（X室），租赁记录含户型。
+    用租赁记录中 X室→面积 的映射，将成交记录按面积归入对应户型组。
+
+    匹配策略：
+      1. 精确面积匹配：sale.area == rental.area 直接归入该户型
+      2. 8% 容忍度匹配：未匹配的 sale 面积在已匹配户型面积的 ±8% 内也归入
 
     Returns:
-        [{"sale_date":..., "rental_date":..., "area":..., "sale_unit_price":...,
-          "monthly_rent":..., "rent_sale_ratio":..., "yield_pct":...}, ...]
+        [{"户型": "2室", ...}, ...]
     """
+    from collections import defaultdict
+
     cutoff = datetime.now() - timedelta(days=months * 30)
 
-    # 过滤近期记录并解析日期
     def filter_recent(records):
         result = []
         for r in records:
@@ -502,45 +574,141 @@ def match_and_calculate(
     if not recent_sales or not recent_rentals:
         return []
 
-    matches = []
-    for sale in recent_sales:
-        sale_area = sale["area"]
-        sale_price = sale.get("unit_price", 0)
-        if not sale_price:
+    # --- 从租赁记录构建: 户型(卧室数) → 面积集合 ---
+    bed_areas = defaultdict(set)  # {1: {45.0, 50.0}, 2: {65.0, 72.0}, ...}
+    for r in recent_rentals:
+        if r.get("layout"):
+            beds = _extract_bedrooms(r["layout"])
+            if beds and r.get("area"):
+                bed_areas[beds].add(float(r["area"]))
+
+    if not bed_areas:
+        return []
+
+    # --- 按面积将成交记录归入户型组 ---
+    sale_groups = defaultdict(list)  # {1: [sale1, sale2], 2: [...]}
+
+    for r in recent_sales:
+        if not r.get("unit_price") or not r.get("area"):
+            continue
+        sa = float(r["area"])
+
+        # Step 1: 精确面积匹配
+        matched = False
+        for beds, areas in bed_areas.items():
+            if sa in areas:
+                sale_groups[beds].append(r)
+                matched = True
+                break
+        if matched:
             continue
 
-        # 找面积最接近的租赁记录
-        best_rental = None
-        best_diff = float("inf")
-        for rental in recent_rentals:
-            rental_area = rental["area"]
-            diff = abs(sale_area - rental_area) / max(sale_area, rental_area)
-            if diff < area_tolerance and diff < best_diff:
-                best_diff = diff
-                best_rental = rental
+        # Step 2: ±8% 容忍度匹配
+        for beds, areas in bed_areas.items():
+            for ref_area in areas:
+                if ref_area > 0 and abs(sa - ref_area) / ref_area <= area_tolerance:
+                    sale_groups[beds].append(r)
+                    matched = True
+                    break
+            if matched:
+                break
 
-        if best_rental and best_rental.get("monthly_rent"):
-            total_price = sale_price * sale_area
-            annual_rent = best_rental["monthly_rent"] * 12
-            ratio = total_price / annual_rent if annual_rent > 0 else 0
-            yield_pct = (annual_rent / total_price * 100) if total_price > 0 else 0
+    # --- 租赁记录按卧室数分组 ---
+    rental_groups = defaultdict(list)
+    for r in recent_rentals:
+        if r.get("rent_per_sqm") and r.get("layout"):
+            beds = _extract_bedrooms(r["layout"])
+            if beds:
+                rental_groups[beds].append(r)
 
-            matches.append({
-                "成交日期": sale.get("date", ""),
-                "租赁日期": best_rental.get("date", ""),
-                "面积(㎡)": sale_area,
-                "成交单价(元/㎡)": int(sale_price),
-                "估算总价(万)": round(total_price / 10000, 1),
-                "月租金(元)": int(best_rental["monthly_rent"]),
-                "租售比(年)": round(ratio, 1),
-                "租金收益率(%)": round(yield_pct, 2),
-                "成交户型": sale.get("layout", ""),
-                "租赁户型": best_rental.get("layout", ""),
-            })
+    all_beds = sorted(set(list(sale_groups.keys()) + list(rental_groups.keys())))
+    results = []
 
-    # 按面积排序
-    matches.sort(key=lambda m: m["面积(㎡)"])
-    return matches
+    for beds in all_beds:
+        sales = sale_groups.get(beds, [])
+        rentals = rental_groups.get(beds, [])
+        if not sales or not rentals:
+            continue
+
+        avg_sale = sum(r["unit_price"] for r in sales) / len(sales)
+        avg_rent = sum(r["rent_per_sqm"] for r in rentals) / len(rentals)
+        annual_rent = avg_rent * 12
+        ratio = avg_sale / annual_rent if annual_rent > 0 else 0
+        yield_pct = (annual_rent / avg_sale * 100) if avg_sale > 0 else 0
+
+        sale_dates = sorted([r.get("date","") for r in sales if r.get("date")])
+        rental_dates = sorted([r.get("date","") for r in rentals if r.get("date")])
+
+        results.append({
+            "户型": f"{beds}室",
+            "成交记录数": len(sales),
+            "租赁记录数": len(rentals),
+            "成交日期范围": f"{sale_dates[0]}~{sale_dates[-1]}" if sale_dates else "",
+            "租赁日期范围": f"{rental_dates[0]}~{rental_dates[-1]}" if rental_dates else "",
+            "均价(元/㎡)": int(avg_sale),
+            "每平米月租(元)": round(avg_rent, 2),
+            "租售比(年)": round(ratio, 1),
+            "租金收益率(%)": round(yield_pct, 2),
+        })
+
+    return results
+
+
+# ---- 统计信息页解析 ----
+
+
+def parse_stats_page(ocr_text):
+    """从小程序小区统计信息页 OCR 文本中提取统计数量。
+
+    小程序 OCR 横向排列: ['统计在售数量','近3月统计成交','历史统计成交','24套','1套','131套']
+    通过位置对应: 第一个数字 = 统计在售数量, 第三个数字 = 历史统计成交
+    """
+    import re
+    result = {}
+    numbers = re.findall(r'(\d+)\s*套', ocr_text)
+    if len(numbers) >= 1:
+        result["统计在售数量"] = int(numbers[0])
+    if len(numbers) >= 3:
+        result["历史统计成交"] = int(numbers[2])
+    return result
+
+
+# ---- 智能滚动（按日期截止）----
+
+
+_CUTOFF = None
+_OCR_LOG = []  # 累积各小区 OCR 原文记录
+
+
+def set_scroll_cutoff(months=None, cutoff_date=None):
+    """设置滚动截止日期。months 和 cutoff_date 二选一。"""
+    global _CUTOFF
+    if cutoff_date:
+        d = parse_date(cutoff_date)
+        _CUTOFF = d if d else (datetime.now() - timedelta(days=months * 30 if months else 90))
+    else:
+        _CUTOFF = datetime.now() - timedelta(days=(months or 3) * 30)
+
+
+def _accumulate_ocr_log(name: str, record_type: str, screens: list):
+    """累积 OCR 原文记录到全局日志"""
+    import os as _os
+    pages = []
+    for s in screens:
+        pages.append({
+            "page_name": _os.path.basename(s["file"]),
+            "ocr_result": s.get("ocr_text", ""),
+        })
+    entry = {"house_name": name, "records": {record_type: pages}}
+    _OCR_LOG.append(entry)
+
+
+def _flush_ocr_log(out_dir):
+    """写入 OCR 原文 JSON 文件"""
+    log_path = out_dir / "ocr_raw_log.json"
+    with open(str(log_path), "w", encoding="utf-8") as f:
+        json.dump(_OCR_LOG, f, ensure_ascii=False, indent=2)
+    print(f"OCR \u539f\u6587\u65e5\u5fd7 \u2192 {log_path}")
 
 
 # ============================================================
@@ -616,18 +784,31 @@ class MiniProgramBot:
     # --- 步骤4: 点击「历史成交记录」→ 进入成交详情页 ---
     def step_enter_sale_detail(self, name: str):
         print(f"  [4/8] 点击「历史成交记录」...")
+        self._stats_info = {}  # 统计信息
         if self.mode == "auto":
             ss_path = str(self.ss_dir / f"debug_{name}_04_stats_page.png")
             _screenshot(ss_path)
             time.sleep(0.2)
             
-            # OCR 定位按钮
+            # OCR 定位按钮，同时解析统计信息
             ocr = get_ocr()
             if hasattr(ocr, "__call__") and type(ocr).__name__ == "RapidOCR":
                 results, _ = ocr(ss_path)
             else:
                 results = ocr.readtext(ss_path)
-            
+
+            # 收集全部 OCR 文本用于解析统计数字
+            all_texts = []
+            for item in results:
+                if hasattr(item, '__len__') and len(item) >= 2:
+                    if hasattr(item[1], 'lower'):
+                        all_texts.append(str(item[1]))
+                    else:
+                        all_texts.append(str(item[1][0]) if isinstance(item[1], (list, tuple)) else str(item[1]))
+
+            all_text = " ".join(all_texts)
+            self._stats_info = parse_stats_page(all_text)
+
             clicked = False
             for item in results:
                 if hasattr(item, '__len__') and len(item) >= 2:
@@ -640,12 +821,10 @@ class MiniProgramBot:
                     
                     text = str(text)
                     if "历史成交" in text:
-                        # 计算中心坐标
                         xs = [p[0] for p in box]
                         ys = [p[1] for p in box]
                         cx = int(sum(xs) / len(xs))
                         cy = int(sum(ys) / len(ys))
-                        # 转比例坐标
                         xr = cx / EMULATOR_WIDTH
                         yr = cy / EMULATOR_HEIGHT
                         print(f"    定位到「{text}」({xr:.3f}, {yr:.3f})")
@@ -663,60 +842,83 @@ class MiniProgramBot:
 
     # --- 步骤5: 截取房产成交记录（默认tab）---
     def step_capture_sale(self, name: str) -> list[dict]:
-        """成交详情页默认显示房产成交 → 滚动截取 → OCR → 重试 → 去重"""
+        """成交详情页默认显示房产成交 → 滚动截取(按日期截止) → OCR → 去重"""
         print(f"  [5/8] 截取房产成交记录...")
         records = []
-        seen = set()  # 去重
+        seen = set()
         debug = {"screens": []}
+        MAX_SCREENS = 20  # 最大滚动次数
         if self.mode == "auto":
-            for i in range(2):
+            for i in range(MAX_SCREENS):
                 ss_path = str(self.ss_dir / f"sale_{name}_{i}.png")
                 _screenshot(ss_path)
                 raw_text = ocr_text(ss_path)
+
+                # 检查是否已无数据
+                if "暂无历史成交记录" in raw_text:
+                    print(f"    第{i+1}屏显示暂无记录，停止滚动")
+                    break
+
                 recs = ocr_parse_transactions(ss_path, mode="sale")
-                
-                # 加载重试
-                if i == 0 and not recs and "暂无" not in raw_text:
+
+                # 加载重试（仅第1屏）
+                if i == 0 and not recs:
                     for retry in range(3):
                         print(f"    等待加载... (重试{retry+1}/3)")
                         time.sleep(1.0)
                         _screenshot(ss_path)
                         raw_text = ocr_text(ss_path)
                         recs = ocr_parse_transactions(ss_path, mode="sale")
-                        if recs or "暂无" in raw_text:
+                        if recs:
                             break
-                
+
                 for r in recs:
-                    key = tuple(r.get(f) for f in sorted(r.keys()))
+                    key = f"{r.get('date','')}_{r.get('area','')}_{r.get('layout','')}"
                     if key not in seen:
                         seen.add(key)
                         records.append(r)
-                
-                debug["screens"].append({"file": ss_path, "ocr_text": raw_text, "parsed": len(recs)})
-                if i < 1:
-                    _scroll_up()
+
+                debug["screens"].append({"file": ss_path, "ocr_text": raw_text,"parsed": len(recs)})
+
+                # 决定是否继续滚动
+                should_stop = False
+                if _CUTOFF:
+                    dates = [parse_date(r.get("date","")) for r in recs if r.get("date")]
+                    valid_dates = [d for d in dates if d]
+                    if any(d < _CUTOFF for d in valid_dates):
+                        print(f"    发现早于 {_CUTOFF.strftime('%Y-%m-%d')} 的记录，停止滚动")
+                        should_stop = True
+                if "已加载全部数据" in raw_text or "全部数据" in raw_text:
+                    print("    检测到「已加载全部数据」，停止滚动")
+                    should_stop = True
+                if i >= 1 and not recs:
+                    should_stop = True
+                if should_stop:
+                    break
+                _scroll_up()
         else:
-            for i in range(2):
+            for i in range(MAX_SCREENS):
                 ss_path = str(self.ss_dir / f"sale_{name}_{i}.png")
-                prompt = f"  请截图第{i+1}屏房产成交保存到 {ss_path}"
-                if i > 0:
-                    prompt += "，按回车(无更多则按 n)"
+                if i == 0:
+                    action = input(f"  请截图第1屏房产成交保存到 {ss_path}，按回车")
                 else:
-                    prompt += "，按回车"
-                action = input(prompt)
+                    action = input(f"  请滚动后截图第{i+1}屏保存到 {ss_path}，按回车(无则按 n)")
                 if action.lower() == "n":
                     break
                 if os.path.exists(ss_path):
                     raw_text = ocr_text(ss_path)
                     recs = ocr_parse_transactions(ss_path, mode="sale")
-                    records.extend(recs)
+                    for r in recs:
+                        key = f"{r.get('date','')}_{r.get('area','')}_{r.get('layout','')}"
+                        if key not in seen:
+                            seen.add(key)
+                            records.append(r)
                     debug["screens"].append({"file": ss_path, "ocr_text": raw_text, "parsed": len(recs)})
+
         debug["total_parsed"] = len(records)
-        # Save debug file
         debug_path = self.ss_dir / f"debug_{name}_sale.json"
         with open(debug_path, "w", encoding="utf-8") as f:
             json.dump(debug, f, ensure_ascii=False, indent=2)
-        # Append to OCR records CSV
         ocr_csv = self.ss_dir / "ocr_records.csv"
         header = not ocr_csv.exists()
         with open(ocr_csv, "a", newline="", encoding="utf-8-sig") as f:
@@ -724,46 +926,69 @@ class MiniProgramBot:
                 f.write("小区名称,类型,日期,面积,户型,单价(元/㎡),总价(万)\n")
             for r in records:
                 f.write(f"{name},sale,{r.get('date','')},{r.get('area','')},{r.get('layout','')},{r.get('unit_price','')},{r.get('total_price','')}\n")
+        # 累积 OCR 原文
+        _accumulate_ocr_log(name, "sale", debug.get("screens", []))
         print(f"    识别到 {len(records)} 条成交记录")
         return records
 
     # --- 步骤6: 切换租赁成交并截取 ---
     def step_capture_rental(self, name: str) -> list[dict]:
-        """点击「租赁成交」tab → 滚动截取 → OCR → 重试 → 去重"""
+        """点击「租赁成交」tab → 滚动截取(按日期截止) → OCR → 去重"""
         print(f"  [6/8] 截取租赁成交记录...")
         records = []
-        seen = set()  # 去重
+        seen = set()
         debug = {"screens": []}
+        MAX_SCREENS = 20
         if self.mode == "auto":
             _tap(*COORDS["detail_tab_rental"])
             time.sleep(1.0)
-            for i in range(2):
+            for i in range(MAX_SCREENS):
                 ss_path = str(self.ss_dir / f"rental_{name}_{i}.png")
                 _screenshot(ss_path)
                 raw_text = ocr_text(ss_path)
+
+                if "暂无租赁成交记录" in raw_text:
+                    print(f"    第{i+1}屏显示暂无记录，停止滚动")
+                    break
+
                 recs = ocr_parse_transactions(ss_path, mode="rental")
-                
-                # 加载重试
-                if i == 0 and not recs and "暂无" not in raw_text:
+
+                # 加载重试（仅第1屏）
+                if i == 0 and not recs:
                     for retry in range(3):
                         print(f"    等待加载... (重试{retry+1}/3)")
                         time.sleep(1.0)
                         _screenshot(ss_path)
                         raw_text = ocr_text(ss_path)
                         recs = ocr_parse_transactions(ss_path, mode="rental")
-                        if recs or "暂无" in raw_text:
+                        if recs:
                             break
-                
+
                 for r in recs:
-                    key = tuple(r.get(f) for f in sorted(r.keys()))
+                    key = f"{r.get('date','')}_{r.get('area','')}_{r.get('layout','')}"
                     if key not in seen:
                         seen.add(key)
                         records.append(r)
                 debug["screens"].append({"file": ss_path, "ocr_text": raw_text, "parsed": len(recs)})
-                if i < 1:
-                    _scroll_up()
+
+                # 决定是否继续
+                should_stop = False
+                if _CUTOFF:
+                    dates = [parse_date(r.get("date","")) for r in recs if r.get("date")]
+                    valid_dates = [d for d in dates if d]
+                    if any(d < _CUTOFF for d in valid_dates):
+                        print(f"    发现早于 {_CUTOFF.strftime('%Y-%m-%d')} 的记录，停止滚动")
+                        should_stop = True
+                if "已加载全部数据" in raw_text or "全部数据" in raw_text:
+                    print("    检测到「已加载全部数据」，停止滚动")
+                    should_stop = True
+                if i >= 1 and not recs:
+                    should_stop = True
+                if should_stop:
+                    break
+                _scroll_up()
         else:
-            for i in range(2):
+            for i in range(MAX_SCREENS):
                 ss_path = str(self.ss_dir / f"rental_{name}_{i}.png")
                 if i == 0:
                     action = input(f"  请切换到租赁成交tab，截图第1屏保存到 {ss_path}，按回车")
@@ -774,13 +999,17 @@ class MiniProgramBot:
                 if os.path.exists(ss_path):
                     raw_text = ocr_text(ss_path)
                     recs = ocr_parse_transactions(ss_path, mode="rental")
-                    records.extend(recs)
+                    for r in recs:
+                        key = f"{r.get('date','')}_{r.get('area','')}_{r.get('layout','')}"
+                        if key not in seen:
+                            seen.add(key)
+                            records.append(r)
                     debug["screens"].append({"file": ss_path, "ocr_text": raw_text, "parsed": len(recs)})
+
         debug["total_parsed"] = len(records)
         debug_path = self.ss_dir / f"debug_{name}_rental.json"
         with open(debug_path, "w", encoding="utf-8") as f:
             json.dump(debug, f, ensure_ascii=False, indent=2)
-        # Append to OCR records CSV
         ocr_csv = self.ss_dir / "ocr_records.csv"
         header = not ocr_csv.exists()
         with open(ocr_csv, "a", newline="", encoding="utf-8-sig") as f:
@@ -788,6 +1017,7 @@ class MiniProgramBot:
                 f.write("小区名称,类型,日期,面积,户型,月租金(元)\n")
             for r in records:
                 f.write(f"{name},rental,{r.get('date','')},{r.get('area','')},{r.get('layout','')},{r.get('monthly_rent','')}\n")
+        _accumulate_ocr_log(name, "rental", debug.get("screens", []))
         print(f"    识别到 {len(records)} 条租赁记录")
         return records
 
@@ -808,15 +1038,13 @@ class MiniProgramBot:
 
 OUTPUT_HEADER = [
     "小区名称", "商圈", "建成年份", "在售套数",
-    "成交日期", "租赁日期", "面积(㎡)",
-    "成交单价(元/㎡)", "估算总价(万)", "月租金(元)",
-    "租售比(年)", "租金收益率(%)",
-    "成交户型", "租赁户型",
+    "成交记录数", "租赁记录数", "户型匹配组数", "状态",
 ]
 
 
 def process_communities(csv_input: str, csv_output: str, mode: str = "manual",
                         start_from: int = 0, months: int = 3,
+                        cutoff_date: str = None, max_communities: int = 0,
                         out_dir: str = "data", append_mode: bool = True):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -826,11 +1054,15 @@ def process_communities(csv_input: str, csv_output: str, mode: str = "manual",
 
     file_mode = "a" if append_mode else "w"
 
+    # 设置滚动截止日期
+    set_scroll_cutoff(months=months, cutoff_date=cutoff_date)
+
     print(f"\n{'='*60}")
     print(f"行舟深房自动化查询")
     print(f"输入: {csv_input}")
     print(f"输出目录: {out_dir} (模式: {'追加' if append_mode else '覆盖'})")
-    print(f"模式: {mode} | 时间窗口: {months}个月 | 起始: 第{start_from+1}个")
+    cut_info = cutoff_date if cutoff_date else f"近{months}个月"
+    print(f"模式: {mode} | 截止: {cut_info} | 起始: 第{start_from+1}个")
     print(f"{'='*60}")
 
     if mode == "auto" and not touch_check_device():
@@ -871,14 +1103,28 @@ def process_communities(csv_input: str, csv_output: str, mode: str = "manual",
 
     # 小区租售比单独文件
     ratio_csv = out_dir / "小区租售比结果.csv"
-    ratio_out = open(ratio_csv, file_mode, newline="", encoding="utf-8-sig")
-    ratio_writer = csv.DictWriter(ratio_out, fieldnames=[
-        "小区名称", "商圈", "建成年份", "在售套数",
+    ratio_fields = [
+        "小区名称", "商圈", "建成年份", "在售套数", "房屋总数",
+        "统计在售数量", "在售率(%)", "历史统计成交", "换手率(%)",
         "成交记录数", "租赁记录数", "均价(元/㎡)", "每平米月租(元)",
         "年化租金(元/㎡)", "租售比(年)", "租金收益率(%)",
-    ])
+    ]
+    ratio_out = open(ratio_csv, file_mode, newline="", encoding="utf-8-sig")
+    ratio_writer = csv.DictWriter(ratio_out, fieldnames=ratio_fields)
     if not append_mode or not os.path.getsize(ratio_csv):
         ratio_writer.writeheader()
+
+    # 户型租售比单独文件
+    layout_csv = out_dir / "户型租售比结果.csv"
+    layout_fields = [
+        "小区名称", "商圈", "建成年份", "户型",
+        "成交记录数", "租赁记录数", "均价(元/㎡)", "每平米月租(元)",
+        "租售比(年)", "租金收益率(%)",
+    ]
+    layout_out = open(layout_csv, file_mode, newline="", encoding="utf-8-sig")
+    layout_writer = csv.DictWriter(layout_out, fieldnames=layout_fields)
+    if not append_mode or not os.path.getsize(layout_csv):
+        layout_writer.writeheader()
 
     # OCR 记录文件
     ocr_csv = out_dir / "ocr_records.csv"
@@ -917,7 +1163,7 @@ def process_communities(csv_input: str, csv_output: str, mode: str = "manual",
 
                 if getattr(bot, "_skip_community", False):
                     _log_exception(name, "not exist", "未找到历史成交记录")
-                    writer.writerow({"小区名称": name, "商圈": sd})
+                    writer.writerow({"小区名称": name, "商圈": sd, "状态": "未收录"})
                     out_f.flush()
                     bot.step_go_home(n=1)
                     processed += 1
@@ -929,53 +1175,84 @@ def process_communities(csv_input: str, csv_output: str, mode: str = "manual",
                 matches = match_and_calculate(sale_records, rental_records, months=months)
                 bot.step_go_home()
 
-                # 小区级别平均租售比
-                avg_ratio = _calc_community_ratio(sale_records, rental_records)
+                # 小区级别平均租售比 + 户型分组
+                avg_ratio, layout_ratios = _calc_community_ratio(sale_records, rental_records)
+                total_units_str = row.get("房屋总数", "") or row.get("unit_count", "")
+                total_units = int(total_units_str) if total_units_str else None
+
+                # 在售率和换手率
+                stats = getattr(bot, "_stats_info", {})
+                on_sale = stats.get("统计在售数量")
+                hist_deal = stats.get("历史统计成交")
+                sale_rate = round(on_sale / total_units * 100, 1) if on_sale and total_units else None
+                turnover_rate = round(hist_deal / total_units * 100, 1) if hist_deal and total_units else None
+
                 if avg_ratio:
-                    ratio_writer.writerow({
-                        "小区名称": name, "商圈": sd, "建成年份": yr, "在售套数": stock,
+                    row_data = {
+                        "小区名称": name, "商圈": sd, "建成年份": yr,
+                        "在售套数": stock, "房屋总数": total_units,
+                        "统计在售数量": on_sale, "在售率(%)": sale_rate,
+                        "历史统计成交": hist_deal, "换手率(%)": turnover_rate,
                         **avg_ratio,
-                    })
+                    }
+                    ratio_writer.writerow(row_data)
                     ratio_out.flush()
 
-                # 写入逐条匹配结果
-                if matches:
-                    for m in matches:
-                        m["小区名称"] = name; m["商圈"] = sd
-                        m["建成年份"] = yr; m["在售套数"] = stock
-                        writer.writerow(m)
-                    out_f.flush()
-                    print(f"  → {len(matches)} 组匹配")
-                else:
-                    writer.writerow({"小区名称": name, "商圈": sd, "建成年份": yr, "在售套数": stock})
-                    out_f.flush()
-                    print(f"  → 成交 {len(sale_records)} 条, 租赁 {len(rental_records)} 条, 无匹配")
+                # 写入户型租售比
+                if layout_ratios:
+                    for loft, lr in layout_ratios.items():
+                        layout_writer.writerow({
+                            "小区名称": name, "商圈": sd, "建成年份": yr, "户型": loft,
+                            **lr,
+                        })
+                    layout_out.flush()
+                    print(f"  → {len(layout_ratios)} 种户型租售比: {', '.join(layout_ratios.keys())}")
+
+                # 写入处理日志
+                status = f"{len(matches)}组户型" if matches else "无户型匹配"
+                writer.writerow({
+                    "小区名称": name, "商圈": sd, "建成年份": yr, "在售套数": stock,
+                    "成交记录数": len(sale_records), "租赁记录数": len(rental_records),
+                    "户型匹配组数": len(matches), "状态": status,
+                })
+                out_f.flush()
 
                 processed += 1
                 existing.add(name)
+                if max_communities and processed >= max_communities:
+                    print(f"\n  已达上限 ({max_communities} 个)，停止")
+                    raise StopIteration()
 
+            except StopIteration:
+                raise
             except Exception as e:
                 import traceback
                 detail = traceback.format_exc()
                 print(f"  ✗ 异常: {e}")
                 _log_exception(name, "error", detail)
-                writer.writerow({"小区名称": name, "商圈": sd})
+                writer.writerow({"小区名称": name, "商圈": sd, "状态": "异常"})
                 out_f.flush()
                 processed += 1
                 existing.add(name)
+                if max_communities and processed >= max_communities:
+                    print(f"\n  已达上限 ({max_communities} 个)，停止")
+                    raise StopIteration()
                 try:
                     bot.step_go_home(n=1)
                 except:
                     pass
 
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, StopIteration):
         print(f"\n中断! 已处理 {processed} 个")
     finally:
         out_f.close()
         ratio_out.close()
+        layout_out.close()
 
+    _flush_ocr_log(out_dir)
     print(f"\n完成! {processed} 个小区 → {csv_output}")
     print(f"小区租售比 → {ratio_csv}")
+    print(f"户型租售比 → {layout_csv}")
     print(f"异常记录 → {exc_csv}")
 
 
@@ -990,12 +1267,14 @@ if __name__ == "__main__":
 
     auto = sp.add_parser("auto", help="全自动模式 (ADB)")
     auto.add_argument("--csv", required=True)
-    auto.add_argument("--output", default="data/租售比结果.csv")
+    auto.add_argument("--output", default="data/租售比结果_户型租售比_福田.csv")
     auto.add_argument("--outdir", default="data", help="输出目录 (所有CSV/截图)")
     auto.add_argument("--append", action="store_true", default=True, help="追加模式 (默认)")
     auto.add_argument("--overwrite", action="store_true", help="覆盖模式")
     auto.add_argument("--start-from", type=int, default=0)
     auto.add_argument("--months", type=int, default=3, help="匹配近N个月数据")
+    auto.add_argument("--cutoff-date", default=None, help="截止日期(如 2026-01-01)，优先级高于 --months")
+    auto.add_argument("--limit", type=int, default=0, help="最多处理N个小区(0=无限制)")
 
     manual = sp.add_parser("manual", help="半自动模式 (手动截图)")
     manual.add_argument("--csv", required=True)
@@ -1005,12 +1284,16 @@ if __name__ == "__main__":
     manual.add_argument("--overwrite", action="store_true")
     manual.add_argument("--start-from", type=int, default=0)
     manual.add_argument("--months", type=int, default=3)
+    manual.add_argument("--cutoff-date", default=None, help="截止日期(如 2026-01-01)")
+    manual.add_argument("--limit", type=int, default=0, help="最多处理N个小区(0=无限制)")
 
     args = p.parse_args()
     if args.cmd in ("auto", "manual"):
         append_mode = not getattr(args, "overwrite", False)
         process_communities(args.csv, args.output, mode=args.cmd,
                            start_from=args.start_from, months=args.months,
+                           cutoff_date=getattr(args, "cutoff_date", None),
+                           max_communities=getattr(args, "limit", 0),
                            out_dir=getattr(args, "outdir", "data"),
                            append_mode=append_mode)
     else:
